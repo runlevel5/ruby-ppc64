@@ -4232,8 +4232,9 @@ fn gen_function_stub(cb: &mut CodeBlock, iseq_call: IseqCallRef) -> Result<CodeP
             CArgLocation::Reg(reg) => reg,
             CArgLocation::StackSlot(slot) => {
                 // The stub runs before any frame setup, so stack-passed arguments
-                // sit right above the return address (x86_64) or right at the
-                // native SP (arm64, where the return address is in a register).
+                // sit right above the return address (x86_64), right at the
+                // native SP (arm64, where the return address is in a register),
+                // or above the linkage and parameter save areas (ppc64).
                 asm.load_into(scratch_reg, Opnd::mem(64, NATIVE_STACK_PTR, C_STACK_ARGS_ENTRY_OFFSET + slot as i32 * SIZEOF_VALUE_I32));
                 scratch_reg
             }

@@ -811,6 +811,7 @@ rb_jit_reserve_addr_space(uint32_t mem_size)
 # else
     // On x86-64, aim for the +/-2GiB range of near CALL,
     // balancing space probed and time spent probing.
+    // 64-bit PowerPC does the same, for the +/-8GiB of its prefixed instructions.
     const uintptr_t probe_stride = 64 * 1024 * 1024;
     // Related to the stride. Any successful trial will be within INT32_MAX
     // range with slack for the binary size.
@@ -1072,7 +1073,7 @@ void
 rb_jit_icache_invalidate(void *start, void *end)
 {
     // Clear/invalidate the instruction cache. Compiles to nothing on x86_64
-    // but required on ARM before running freshly written code.
+    // but required on ARM and PowerPC before running freshly written code.
     // On Darwin it's the same as calling sys_icache_invalidate().
 #ifdef __GNUC__
     __builtin___clear_cache(start, end);

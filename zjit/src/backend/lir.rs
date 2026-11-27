@@ -2593,7 +2593,7 @@ impl Assembler
     /// in C calling convention registers, and pop saved registers after.
     ///
     /// Arguments that don't fit in `c_arg_regs` are passed on the native stack
-    /// as specified by the C ABI (SysV on x86_64, AAPCS64 on arm64): an
+    /// as specified by the C ABI (SysV on x86_64, AAPCS64 on arm64, ELF on ppc64): an
     /// outgoing-argument area is reserved *below* the survivor pushes right
     /// before the call and torn down right after it. Keeping the pushes above
     /// that area matters for two reasons: stack maps locate pushed survivors
@@ -2707,7 +2707,7 @@ impl Assembler
                     }
 
                     // Push arguments that don't fit in `c_arg_regs` onto the
-                    // native stack, as specified by the C ABI (SysV/AAPCS64).
+                    // native stack, as specified by the C ABI (SysV/AAPCS64/ELF).
                     // Pairs are pushed from the last argument to the first so
                     // that lower-numbered arguments end up at lower addresses,
                     // with an odd argument count padded to a full pair to keep
