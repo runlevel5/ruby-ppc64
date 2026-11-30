@@ -4522,7 +4522,8 @@ fn gen_load_fixnum(asm: &mut Assembler, ptr: Opnd, num_bytes: usize, byteswap: b
     let num_bits = (num_bytes * 8) as u8;
     let value = asm.load(Opnd::mem(num_bits, ptr, 0));
 
-    let value = if byteswap {
+    // byteswap is what a little-endian host needs to do
+    let value = if num_bytes > 1 && byteswap != cfg!(target_endian = "big") {
         asm.byteswap(value.with_num_bits(num_bits))
     } else {
         value
