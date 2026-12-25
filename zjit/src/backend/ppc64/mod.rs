@@ -3,6 +3,7 @@ use crate::asm::ppc64::*;
 use crate::codegen::split_patch_point;
 use crate::cruby::*;
 use crate::backend::lir::*;
+use crate::backend::parcopy;
 use crate::options::asm_dump;
 use crate::stats::{CompileError, trace_compile_phase};
 use crate::virtualmem::CodePtr;
@@ -333,8 +334,8 @@ pub const ALLOC_REGS: &[Reg] = &[
 const SCRATCH0_OPND: Opnd = Opnd::Reg(R11_REG);
 const SCRATCH1_OPND: Opnd = Opnd::Reg(R12_REG);
 
-/// A scratch register available for use by resolve_ssa to break register copy cycles.
-/// Must not overlap with ALLOC_REGS or other preserved registers.
+/// A scratch register for `handle_caller_saved_regs` to save a CCall return value
+/// across survivor pops. Must not overlap with ALLOC_REGS or other preserved registers.
 pub const SCRATCH_REG: Reg = R11_REG;
 
 impl Assembler {
@@ -354,6 +355,7 @@ impl Assembler {
     /// Return true if opnd contains a scratch reg
     pub fn has_scratch_reg(opnd: Opnd) -> bool {
         Self::has_reg(opnd, SCRATCH0_OPND.unwrap_reg())
+            || Self::has_reg(opnd, SCRATCH1_OPND.unwrap_reg())
     }
 
     /// Get the list of registers from which we will allocate on this platform
@@ -658,8 +660,7 @@ impl Assembler {
     /// VRegs, most splits should happen in [`Self::ppc64_split`]. However, some instructions
     /// need to be split with registers after `alloc_regs`, e.g. for `compile_exits`, so this
     /// splits them and uses scratch registers for it.
-    /// Linearizes all blocks into a single giant block.
-    fn ppc64_scratch_split(self) -> Assembler {
+    fn ppc64_scratch_split(&mut self, block_order: &[BlockId]) {
         /// If opnd is Opnd::Mem with a too large disp, make the disp smaller using lea.
         fn split_large_disp(asm: &mut Assembler, opnd: Opnd, scratch_opnd: Opnd) -> Opnd {
             match opnd {
@@ -754,151 +755,187 @@ impl Assembler {
             }
         }
 
-        let mut asm_local = Assembler::new_with_asm_without_blocks(&self);
-        asm_local.accept_scratch_reg = true;
+        self.accept_scratch_reg = true;
 
-        // Create one giant block to linearize everything into
-        asm_local.new_block_without_id("linearized");
+        // Split each block in place
+        for &block_id in block_order {
+            self.set_current_block(block_id);
 
-        let asm = &mut asm_local;
+            // Take the block's instructions out so the block can be rebuilt
+            // in place with push_insn while we iterate over the old ones.
+            let insns = std::mem::take(&mut self.basic_blocks[block_id.0].insns);
+            self.basic_blocks[block_id.0].insn_ids.clear();
 
-        // Get linearized instructions with branch parameters expanded into ParallelMov
-        let linearized_insns = self.linearize_instructions();
+            let asm = &mut *self;
 
-        // Process each linearized instruction
-        for insn in linearized_insns.iter() {
-            let mut insn = insn.clone();
-            match &mut insn {
-                Insn::Add { left, right, out } |
-                Insn::Sub { left, right, out } |
-                Insn::Mul { left, right, out } |
-                Insn::And { left, right, out } |
-                Insn::Or { left, right, out } |
-                Insn::Xor { left, right, out } |
-                Insn::CSelZ  { truthy: left, falsy: right, out } |
-                Insn::CSelNZ { truthy: left, falsy: right, out } |
-                Insn::CSelE  { truthy: left, falsy: right, out } |
-                Insn::CSelNE { truthy: left, falsy: right, out } |
-                Insn::CSelL  { truthy: left, falsy: right, out } |
-                Insn::CSelLE { truthy: left, falsy: right, out } |
-                Insn::CSelG  { truthy: left, falsy: right, out } |
-                Insn::CSelGE { truthy: left, falsy: right, out } => {
-                    *left = split_memory_read(asm, *left, SCRATCH0_OPND);
-                    *right = split_memory_read(asm, *right, SCRATCH1_OPND);
-                    let mem_out = split_memory_write(out, SCRATCH0_OPND);
+            for insn in insns.iter() {
+                let mut insn = insn.clone();
+                match &mut insn {
+                    Insn::Add { left, right, out } |
+                    Insn::Sub { left, right, out } |
+                    Insn::Mul { left, right, out } |
+                    Insn::And { left, right, out } |
+                    Insn::Or { left, right, out } |
+                    Insn::Xor { left, right, out } |
+                    Insn::CSelZ  { truthy: left, falsy: right, out } |
+                    Insn::CSelNZ { truthy: left, falsy: right, out } |
+                    Insn::CSelE  { truthy: left, falsy: right, out } |
+                    Insn::CSelNE { truthy: left, falsy: right, out } |
+                    Insn::CSelL  { truthy: left, falsy: right, out } |
+                    Insn::CSelLE { truthy: left, falsy: right, out } |
+                    Insn::CSelG  { truthy: left, falsy: right, out } |
+                    Insn::CSelGE { truthy: left, falsy: right, out } => {
+                        *left = split_memory_read(asm, *left, SCRATCH0_OPND);
+                        *right = split_memory_read(asm, *right, SCRATCH1_OPND);
+                        let mem_out = split_memory_write(out, SCRATCH0_OPND);
 
-                    asm.push_insn(insn);
+                        asm.push_insn(insn);
 
-                    if let Some(mem_out) = mem_out {
-                        let mem_out = split_stack_membase(asm, mem_out, SCRATCH1_OPND);
-                        asm.store(mem_out, SCRATCH0_OPND);
+                        if let Some(mem_out) = mem_out {
+                            let mem_out = split_stack_membase(asm, mem_out, SCRATCH1_OPND);
+                            asm.store(mem_out, SCRATCH0_OPND);
+                        }
                     }
-                }
-                Insn::Not { opnd, out } |
-                Insn::ByteSwap { opnd, out } |
-                Insn::LShift { opnd, out, .. } |
-                Insn::RShift { opnd, out, .. } |
-                Insn::URShift { opnd, out, .. } => {
-                    *opnd = split_memory_read(asm, *opnd, SCRATCH0_OPND);
-                    let mem_out = split_memory_write(out, SCRATCH0_OPND);
+                    Insn::Not { opnd, out } |
+                    Insn::ByteSwap { opnd, out } |
+                    Insn::LShift { opnd, out, .. } |
+                    Insn::RShift { opnd, out, .. } |
+                    Insn::URShift { opnd, out, .. } => {
+                        *opnd = split_memory_read(asm, *opnd, SCRATCH0_OPND);
+                        let mem_out = split_memory_write(out, SCRATCH0_OPND);
 
-                    asm.push_insn(insn);
+                        asm.push_insn(insn);
 
-                    if let Some(mem_out) = mem_out {
-                        let mem_out = split_stack_membase(asm, mem_out, SCRATCH1_OPND);
-                        asm.store(mem_out, SCRATCH0_OPND);
+                        if let Some(mem_out) = mem_out {
+                            let mem_out = split_stack_membase(asm, mem_out, SCRATCH1_OPND);
+                            asm.store(mem_out, SCRATCH0_OPND);
+                        }
                     }
-                }
-                Insn::Cmp { left, right } |
-                Insn::Test { left, right } => {
-                    *left = split_memory_read(asm, *left, SCRATCH0_OPND);
-                    *right = split_memory_read(asm, *right, SCRATCH1_OPND);
-                    asm.push_insn(insn);
-                }
-                // For compile_exits, support splitting simple C arguments here
-                Insn::CCall { data } if !data.opnds.is_empty() => {
-                    for (i, opnd) in data.opnds.iter().enumerate() {
-                        asm.load_into(C_ARG_OPNDS[i], *opnd);
-                    }
-                    data.opnds = vec![];
-                    asm.push_insn(insn);
-                }
-                Insn::CPushPair(opnd0, opnd1) => {
-                    if let Some(opnd0) = opnd0 {
-                        *opnd0 = split_push_operand(asm, *opnd0, SCRATCH0_OPND);
-                    }
-                    *opnd1 = split_push_operand(asm, *opnd1, SCRATCH1_OPND);
-                    asm.push_insn(insn);
-                }
-                // For compile_exits, support splitting simple return values here
-                Insn::CRet(opnd) => {
-                    match opnd {
-                        Opnd::Reg(C_RET_REG) => {},
-                        _ => asm.load_into(C_RET_OPND, *opnd),
-                    }
-                    asm.cret(C_RET_OPND);
-                }
-                Insn::Lea { opnd, out } => {
-                    *opnd = split_only_stack_membase(asm, *opnd, SCRATCH0_OPND);
-                    let mem_out = split_memory_write(out, SCRATCH0_OPND);
-
-                    asm.push_insn(insn);
-
-                    if let Some(mem_out) = mem_out {
-                        let mem_out = split_stack_membase(asm, mem_out, SCRATCH1_OPND);
-                        asm.store(mem_out, SCRATCH0_OPND);
-                    }
-                }
-                Insn::Load { opnd, out } |
-                Insn::LoadInto { opnd, dest: out } => {
-                    *out = split_stack_membase(asm, *out, SCRATCH1_OPND);
-
-                    if let Opnd::Mem(_) = out {
-                        *opnd = split_store_source(asm, *opnd, SCRATCH0_OPND);
-                        asm.store(*out, *opnd);
-                    } else {
+                    Insn::LoadSExt { opnd, out } => {
                         *opnd = split_stack_membase(asm, *opnd, SCRATCH0_OPND);
-                        // If in and out are the same, this is a redundant mov
-                        if opnd != out {
-                            asm.push_insn(insn);
+                        let mem_out = split_memory_write(out, SCRATCH0_OPND);
+
+                        asm.push_insn(insn);
+
+                        if let Some(mem_out) = mem_out {
+                            let mem_out = split_stack_membase(asm, mem_out, SCRATCH1_OPND);
+                            asm.store(mem_out, SCRATCH0_OPND);
                         }
                     }
-                }
-                &mut Insn::IncrCounter { mem, value } => {
-                    // It's split here to support IncrCounter in compile_exits.
-                    assert!(matches!(mem, Opnd::UImm(_)));
-                    asm.load_into(SCRATCH0_OPND, mem);
-                    asm.incr_counter(SCRATCH0_OPND, value);
-                }
-                Insn::Store { dest, src } => {
-                    *dest = split_stack_membase(asm, *dest, SCRATCH0_OPND);
-                    *src = split_store_source(asm, *src, SCRATCH1_OPND);
-                    asm.push_insn(insn);
-                }
-                Insn::Mov { dest, src } => {
-                    *dest = split_stack_membase(asm, *dest, SCRATCH1_OPND);
-                    match dest {
-                        Opnd::Reg(_) => {
-                            *src = split_stack_membase(asm, *src, SCRATCH0_OPND);
-                            asm.load_into(*dest, *src);
-                        }
-                        Opnd::Mem(_) => {
-                            *src = split_store_source(asm, *src, SCRATCH0_OPND);
-                            asm.store(*dest, *src);
-                        }
-                        _ => asm.push_insn(insn),
+                    Insn::Cmp { left, right } |
+                    Insn::Test { left, right } => {
+                        *left = split_memory_read(asm, *left, SCRATCH0_OPND);
+                        *right = split_memory_read(asm, *right, SCRATCH1_OPND);
+                        asm.push_insn(insn);
                     }
-                }
-                &mut Insn::PatchPoint(ref data) => {
-                    split_patch_point(asm, &data.target, data.invariant, data.version);
-                }
-                _ => {
-                    asm.push_insn(insn);
+                    // For compile_exits, support splitting simple C arguments here
+                    Insn::CCall { data } if !data.opnds.is_empty() => {
+                        for (i, opnd) in data.opnds.iter().enumerate() {
+                            asm.load_into(C_ARG_OPNDS[i], *opnd);
+                        }
+                        data.opnds = vec![];
+                        asm.push_insn(insn);
+                    }
+                    Insn::CPushPair(opnd0, opnd1) => {
+                        if let Some(opnd0) = opnd0 {
+                            *opnd0 = split_push_operand(asm, *opnd0, SCRATCH0_OPND);
+                        }
+                        *opnd1 = split_push_operand(asm, *opnd1, SCRATCH1_OPND);
+                        asm.push_insn(insn);
+                    }
+                    // For compile_exits, support splitting simple return values here
+                    Insn::CRet(opnd) => {
+                        match opnd {
+                            Opnd::Reg(C_RET_REG) => {},
+                            _ => asm.load_into(C_RET_OPND, *opnd),
+                        }
+                        asm.cret(C_RET_OPND);
+                    }
+                    Insn::Lea { opnd, out } => {
+                        *opnd = split_only_stack_membase(asm, *opnd, SCRATCH0_OPND);
+                        let mem_out = split_memory_write(out, SCRATCH0_OPND);
+
+                        asm.push_insn(insn);
+
+                        if let Some(mem_out) = mem_out {
+                            let mem_out = split_stack_membase(asm, mem_out, SCRATCH1_OPND);
+                            asm.store(mem_out, SCRATCH0_OPND);
+                        }
+                    }
+                    Insn::Load { opnd, out } |
+                    Insn::LoadInto { opnd, dest: out } => {
+                        *out = split_stack_membase(asm, *out, SCRATCH1_OPND);
+
+                        if let Opnd::Mem(_) = out {
+                            *opnd = split_store_source(asm, *opnd, SCRATCH0_OPND);
+                            asm.store(*out, *opnd);
+                        } else {
+                            *opnd = split_stack_membase(asm, *opnd, SCRATCH0_OPND);
+                            // If in and out are the same, this is a redundant mov
+                            if opnd != out {
+                                asm.push_insn(insn);
+                            }
+                        }
+                    }
+                    &mut Insn::IncrCounter { mem, value } => {
+                        // It's split here to support IncrCounter in compile_exits.
+                        assert!(matches!(mem, Opnd::UImm(_)));
+                        asm.load_into(SCRATCH0_OPND, mem);
+                        asm.incr_counter(SCRATCH0_OPND, value);
+                    }
+                    Insn::Store { dest, src } => {
+                        *dest = split_stack_membase(asm, *dest, SCRATCH0_OPND);
+                        *src = split_store_source(asm, *src, SCRATCH1_OPND);
+                        asm.push_insn(insn);
+                    }
+                    Insn::Mov { dest, src } => {
+                        *dest = split_stack_membase(asm, *dest, SCRATCH1_OPND);
+                        match dest {
+                            Opnd::Reg(_) => {
+                                *src = split_stack_membase(asm, *src, SCRATCH0_OPND);
+                                asm.load_into(*dest, *src);
+                            }
+                            Opnd::Mem(_) => {
+                                *src = split_store_source(asm, *src, SCRATCH0_OPND);
+                                asm.store(*dest, *src);
+                            }
+                            _ => asm.push_insn(insn),
+                        }
+                    }
+                    Insn::ParallelMov { moves } => {
+                        // SCRATCH0_OPND breaks cycles and SCRATCH1_OPND is for the source. The
+                        // destination is a register or a stack slot, which needs neither.
+                        for copy in parcopy::sequentialize_register(moves, Some(SCRATCH0_OPND)).unwrap() {
+                            let dest = split_only_stack_membase(asm, copy.destination, SCRATCH1_OPND);
+                            let src = match copy.source {
+                                Opnd::Value(val) if val.special_const_p() => Opnd::UImm(val.as_u64()),
+                                src => src,
+                            };
+                            let dest = if dest == SCRATCH0_OPND { dest.with_num_bits(src.rm_num_bits()) } else { dest };
+                            let src = if src == SCRATCH0_OPND { src.with_num_bits(dest.rm_num_bits()) } else { src };
+                            match dest {
+                                Opnd::Reg(_) => {
+                                    let src = split_stack_membase(asm, src, SCRATCH1_OPND);
+                                    asm.load_into(dest, src);
+                                }
+                                Opnd::Mem(Mem { num_bits, disp, .. }) => {
+                                    assert!(mem_disp_fits(num_bits, disp), "ParallelMov destination out of reach: {dest:?}");
+                                    let src = split_store_source(asm, src, SCRATCH1_OPND);
+                                    asm.store(dest, src);
+                                }
+                                _ => unreachable!("unexpected ParallelMov destination: {dest:?}"),
+                            }
+                        }
+                    }
+                    &mut Insn::PatchPoint(ref data) => {
+                        split_patch_point(asm, &data.target, data.invariant, data.version);
+                    }
+                    _ => {
+                        asm.push_insn(insn);
+                    }
                 }
             }
         }
-
-        asm_local
     }
 
     /// Emit platform-specific machine code
@@ -1210,7 +1247,7 @@ impl Assembler {
 
         // For each instruction
         // NOTE: At this point, the assembler should have been linearized into a single giant block
-        // by either resolve_parallel_mov_pass() or ppc64_scratch_split().
+        // by linearize().
         let mut insn_idx: usize = 0;
         assert_eq!(self.basic_blocks.len(), 1, "Assembler should be linearized into a single block before ppc64_emit");
         let insns = &self.basic_blocks[0].insns;
@@ -1686,6 +1723,7 @@ impl Assembler {
                     cmpdi(cb, opnd.into(), PPC64Opnd::new_imm(0));
                     emit_conditional_jump(self, cb, Condition::NE, target.clone());
                 },
+                Insn::ParallelMov { .. } => unreachable!("ParallelMov should have been lowered in ppc64_scratch_split"),
                 Insn::PatchPoint(..) => unreachable!("PatchPoint should have been lowered to PatchPointPad in ppc64_scratch_split"),
                 Insn::PatchPointPad(side_exit) => {
                     if !patch_point_shares_address(last_patch_point, cb.get_write_pos(), *side_exit) {
@@ -1844,28 +1882,34 @@ impl Assembler {
         // We put compile_exits after alloc_regs to avoid extending live ranges for VRegs spilled on side exits.
         // Exit code is compiled into a separate list of instructions that we append
         // to the last reachable block before scratch_split, so it gets linearized and split.
-        trace_compile_phase("compile_exits", || {
+        let block_order = trace_compile_phase("compile_exits", || {
             let exit_insns = asm.compile_exits();
+
+            let block_order = asm.block_order();
 
             // Append exit instructions to the last reachable block so they are
             // included in linearize_instructions and processed by scratch_split.
-            if let Some(&last_block) = asm.block_order().last() {
+            if let Some(&last_block) = block_order.last() {
                 for insn in exit_insns {
                     asm.basic_blocks[last_block.0].insns.push(insn);
                     asm.basic_blocks[last_block.0].insn_ids.push(None);
                 }
             }
+
+            block_order
         });
         asm_dump!(asm, compile_exits);
 
         if use_scratch_reg {
-            asm = trace_compile_phase("scratch_split", || asm.ppc64_scratch_split());
+            trace_compile_phase("scratch_split", || asm.ppc64_scratch_split(&block_order));
             asm_dump!(asm, scratch_split);
         } else {
             // For trampolines that use scratch registers, resolve ParallelMov without scratch_reg.
-            asm = trace_compile_phase("resolve_parallel_mov", || asm.resolve_parallel_mov_pass());
+            trace_compile_phase("resolve_parallel_mov", || asm.resolve_parallel_mov_pass());
             asm_dump!(asm, resolve_parallel_mov);
         }
+
+        asm = trace_compile_phase("linearize", || asm.linearize());
 
         trace_compile_phase("emit", || {
             // Create label instances in the code block
@@ -1916,7 +1960,6 @@ mod tests {
 
     /// Disassembly without what depends on where the code is: the offset of each
     /// instruction, and the instructions that load an absolute address into reg
-    #[cfg(feature = "disasm")]
     fn stable_disasm(cb: &CodeBlock, reg: &str) -> String {
         let load_prefixes = ["li", "lis", "ori", "oris", "sldi"].map(|mnemonic| format!("{mnemonic} {reg},"));
         let mut lines: Vec<String> = vec![];
@@ -2317,7 +2360,6 @@ mod tests {
     }
 
     #[test]
-    #[cfg(feature = "disasm")]
     fn test_conditional_branch_to_label_out_of_bc_range() {
         let (mut asm, mut cb) = setup_asm();
         let start = asm.new_label("start");
@@ -2378,7 +2420,6 @@ mod tests {
     }
 
     #[test]
-    #[cfg(feature = "disasm")]
     fn test_emit_je_out_of_b_range() {
         let (mut asm, _) = setup_asm();
         let mut cb = CodeBlock::new_dummy_sized(128 * 1024 * 1024);
@@ -2443,7 +2484,6 @@ mod tests {
     }
 
     #[test]
-    #[cfg(feature = "disasm")]
     fn test_emit_jmp_ptr_out_of_b_range() {
         let (mut asm, _) = setup_asm();
         let mut cb = CodeBlock::new_dummy_sized(128 * 1024 * 1024);
@@ -2495,7 +2535,6 @@ mod tests {
     }
 
     #[test]
-    #[cfg(feature = "disasm")]
     fn test_emit_lea_label() {
         let (mut asm, mut cb) = setup_asm();
 
@@ -3271,7 +3310,6 @@ mod tests {
     }
 
     #[test]
-    #[cfg(feature = "disasm")]
     fn test_ccall_jit_code_in_large_region() {
         // A call into JIT code takes up the same room no matter the address,
         // so that rewriting it with another address fits
