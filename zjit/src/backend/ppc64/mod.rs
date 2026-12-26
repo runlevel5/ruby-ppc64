@@ -1,3 +1,6 @@
+// A rustc that doesn't set target_abi for powerpc64 doesn't know its values either
+#![allow(unexpected_cfgs)]
+
 use crate::asm::{CodeBlock, Label};
 use crate::asm::ppc64::*;
 use crate::codegen::split_patch_point;
@@ -93,9 +96,18 @@ fn power_isa() -> PowerIsa {
 /// aligned to a 16-byte boundary
 const C_SP_STEP: i32 = 16;
 
-/// Size of the area every caller keeps at the bottom of its frame in the ELFv2 ABI:
-/// back chain, CR save, LR save and TOC save doublewords
-const LINKAGE_AREA_SIZE: i32 = 32;
+/// Whether C functions follow the ELFv1 ABI, as they usually do on big-endian Linux
+/// with glibc. A pointer to a C function is then the address of a function descriptor,
+/// which has the entry address of the function followed by its TOC pointer.
+const ELFV1: bool = cfg!(target_abi = "elfv1");
+
+// Little-endian is always ELFv2. Big-endian can be either, and an older rustc doesn't say which.
+#[cfg(all(target_endian = "big", not(any(target_abi = "elfv1", target_abi = "elfv2"))))]
+compile_error!("ZJIT on big-endian PowerPC needs a rustc that sets target_abi");
+
+/// Size of the area every caller keeps at the bottom of its frame: back chain, CR save,
+/// LR save and TOC save doublewords. ELFv1 has two reserved ones before the TOC save.
+const LINKAGE_AREA_SIZE: i32 = if ELFV1 { 48 } else { 32 };
 
 /// Offset of the LR save doubleword in the linkage area. A callee saves its return address
 /// in the one of its caller.
@@ -116,6 +128,25 @@ pub const C_STACK_ARGS_ENTRY_OFFSET: i32 = LINKAGE_AREA_SIZE + PARAM_SAVE_AREA_S
 /// How far a call moves the frame header down for it to become the linkage area of the
 /// callee, with what was above the header right after the parameter save area
 const CALL_AREA_SIZE: i32 = C_STACK_ARGS_ENTRY_OFFSET - FRAME_HEADER_SIZE;
+
+/// Return what C calls the JIT code at `entry` through. With ELFv1 that is the address of
+/// a function descriptor, which this writes. JIT code has no TOC, so only the entry address
+/// is set. With ELFv2 it is the address of the code.
+pub fn gen_c_function_ptr(cb: &mut CodeBlock, entry: CodePtr) -> Result<CodePtr, CompileError> {
+    if !ELFV1 {
+        return Ok(entry);
+    }
+    while cb.get_write_ptr().raw_addr(cb) % SIZEOF_VALUE != 0 {
+        cb.write_byte(0);
+    }
+    let descriptor = cb.get_write_ptr();
+    cb.write_bytes(&(entry.raw_addr(cb) as u64).to_ne_bytes());
+    cb.write_bytes(&[0; 2 * SIZEOF_VALUE]);
+    if cb.has_dropped_bytes() {
+        return Err(CompileError::OutOfMemory);
+    }
+    Ok(descriptor)
+}
 
 /// Whether a lone [`Insn::CPush`] leaves the native SP misaligned for C calls
 pub const CPUSH_MISALIGNS_STACK: bool = false;
@@ -1237,8 +1268,8 @@ impl Assembler {
                 // Use bl when it reaches all of the code region
                 bl(cb, dst_addr as i64 - cb.get_write_ptr().raw_addr(cb) as i64);
             } else {
-                // A C function expects its own address in r12 when called through
-                // its global entry point, to find its TOC with.
+                // With ELFv2, a C function expects its own address in r12 when called
+                // through its global entry point, to find its TOC with.
                 let offset = dst_addr as i64 - cb.get_write_ptr().raw_addr(cb) as i64;
                 // (Aligning a prefixed instruction may move it by a word.)
                 if power_isa() >= PowerIsa::V3_1 && prefixed_imm_fits(offset) && prefixed_imm_fits(offset - 4) {
@@ -1253,6 +1284,12 @@ impl Assembler {
                     if rewritable {
                         (load_insns..LOAD_INSNS).for_each(|_| nop(cb));
                     }
+                }
+                if ELFV1 && !rewritable {
+                    // With ELFv1, what we have is the address of a function descriptor,
+                    // and a C function expects its TOC pointer in r2.
+                    ld(cb, R2, PPC64Opnd::new_mem(64, R12, SIZEOF_VALUE_I32));
+                    ld(cb, R12, PPC64Opnd::new_mem(64, R12, 0));
                 }
                 mtctr(cb, R12);
                 bctrl(cb);
@@ -1649,6 +1686,7 @@ impl Assembler {
                         Opnd::UImm(fptr) => {
                             emit_call_ptr(cb, *fptr);
                         }
+                        // JIT code, which has no function descriptor with ELFv1
                         Opnd::Reg(_) => {
                             mr(cb, R12, fptr.into());
                             mtctr(cb, R12);
@@ -3255,6 +3293,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg(not(target_abi = "elfv1"))]
     fn test_ccall() {
         let (mut asm, mut cb) = setup_asm();
 
@@ -3277,6 +3316,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg(not(target_abi = "elfv1"))]
     fn test_ccall_reg() {
         let (mut asm, mut cb) = setup_asm();
 
@@ -3296,6 +3336,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg(not(target_abi = "elfv1"))]
     fn test_ccall_jit_code() {
         let (mut asm, mut cb) = setup_asm();
 
@@ -3315,6 +3356,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg(not(target_abi = "elfv1"))]
     fn test_ccall_jit_code_in_large_region_isa_3_1() {
         TEST_POWER_ISA.set(PowerIsa::V3_1);
 
@@ -3345,6 +3387,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg(not(target_abi = "elfv1"))]
     fn test_ccall_jit_code_in_large_region() {
         // A call into JIT code takes up the same room no matter the address,
         // so that rewriting it with another address fits
@@ -3373,6 +3416,125 @@ mod tests {
         ld r0, 0(r1)
         stdu r0, 0x50(r1)
         ");
+    }
+
+    #[test]
+    #[cfg(target_abi = "elfv1")]
+    fn test_ccall_elfv1() {
+        let (mut asm, mut cb) = setup_asm();
+
+        // SP moves past the larger linkage area of ELFv1, and the entry address
+        // and the TOC pointer of the callee come from its function descriptor
+        asm.ccall(0x1234_5678 as _, vec![]);
+        asm.compile_with_num_regs(&mut cb, 0);
+
+        assert_disasm_snapshot!(cb.disasm(), @"
+        0x0: ld r0, 0(r1)
+        0x4: stdu r0, -0x60(r1)
+        0x8: lis r12, 0x1234
+        0xc: ori r12, r12, 0x5678
+        0x10: ld r2, 8(r12)
+        0x14: ld r12, 0(r12)
+        0x18: mtctr r12
+        0x1c: bctrl
+        0x20: ld r0, 0(r1)
+        0x24: stdu r0, 0x60(r1)
+        ");
+    }
+
+    #[test]
+    #[cfg(target_abi = "elfv1")]
+    fn test_ccall_reg_elfv1() {
+        let (mut asm, mut cb) = setup_asm();
+
+        // What is in a register is the address of JIT code, not of a function descriptor
+        let _ = asm.ccall_reg(C_ARG_OPNDS[2], VALUE_BITS);
+        asm.compile_with_num_regs(&mut cb, 0);
+
+        assert_disasm_snapshot!(cb.disasm(), @"
+        0x0: ld r0, 0(r1)
+        0x4: stdu r0, -0x60(r1)
+        0x8: mr r12, r5
+        0xc: mtctr r12
+        0x10: bctrl
+        0x14: ld r0, 0(r1)
+        0x18: stdu r0, 0x60(r1)
+        ");
+    }
+
+    #[test]
+    #[cfg(target_abi = "elfv1")]
+    fn test_ccall_jit_code_elfv1() {
+        let (mut asm, mut cb) = setup_asm();
+
+        // JIT code has no function descriptor
+        let target = cb.get_write_ptr().add_bytes(0x100);
+        asm.ccall(target.raw_ptr(&cb), vec![]);
+        asm.compile_with_num_regs(&mut cb, 0);
+
+        assert_disasm_snapshot!(cb.disasm(), @"
+        0x0: ld r0, 0(r1)
+        0x4: stdu r0, -0x60(r1)
+        0x8: bl 0x100
+        0xc: ld r0, 0(r1)
+        0x10: stdu r0, 0x60(r1)
+        ");
+    }
+
+    #[test]
+    #[cfg(target_abi = "elfv1")]
+    fn test_ccall_stack_args_elfv1() {
+        let (mut asm, mut cb) = setup_asm();
+
+        // The 9th argument ends up right above the parameter save area of the callee,
+        // which is 112 bytes above its SP
+        let a0 = asm.load(Opnd::UImm(1));
+        let mut args: Vec<Opnd> = (2..=8).map(|i| asm.load(Opnd::UImm(i))).collect();
+        args.insert(0, a0);
+        args.push(a0);
+        asm.ccall(0 as _, args);
+        asm.compile_with_num_regs(&mut cb, ALLOC_REGS.len());
+
+        assert_disasm_snapshot!(cb.disasm(), @"
+        0x0: li r3, 1
+        0x4: li r4, 2
+        0x8: li r5, 3
+        0xc: li r6, 4
+        0x10: li r7, 5
+        0x14: li r8, 6
+        0x18: li r9, 7
+        0x1c: li r10, 8
+        0x20: ld r0, 0(r1)
+        0x24: stdu r0, -0x10(r1)
+        0x28: std r3, 0x10(r1)
+        0x2c: ld r0, 0(r1)
+        0x30: stdu r0, -0x60(r1)
+        0x34: li r12, 0
+        0x38: ld r2, 8(r12)
+        0x3c: ld r12, 0(r12)
+        0x40: mtctr r12
+        0x44: bctrl
+        0x48: ld r0, 0(r1)
+        0x4c: stdu r0, 0x60(r1)
+        0x50: ld r0, 0(r1)
+        0x54: stdu r0, 0x10(r1)
+        ");
+    }
+
+    #[test]
+    #[cfg(target_abi = "elfv1")]
+    fn test_gen_c_function_ptr_elfv1() {
+        let (_, mut cb) = setup_asm();
+
+        // The descriptor is aligned, and has the entry address and no TOC pointer
+        let entry = cb.get_write_ptr();
+        cb.write_bytes(&[0; 4]);
+        let descriptor = gen_c_function_ptr(&mut cb, entry).unwrap();
+
+        assert_eq!(0, descriptor.raw_addr(&cb) % SIZEOF_VALUE);
+        let doublewords = unsafe { std::ptr::read(descriptor.raw_ptr(&cb) as *const [u64; 3]) };
+        assert_eq!([entry.raw_addr(&cb) as u64, 0, 0], doublewords);
+        assert_eq!(descriptor.raw_addr(&cb) + 3 * SIZEOF_VALUE, cb.get_write_ptr().raw_addr(&cb));
     }
 
     #[test]
@@ -3552,6 +3714,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg(not(target_abi = "elfv1"))]
     fn test_ccall_resolve_parallel_moves_single_cycle() {
         let (mut asm, mut cb) = setup_asm();
 
@@ -3575,6 +3738,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg(not(target_abi = "elfv1"))]
     fn test_ccall_register_preservation() {
         let (mut asm, mut cb) = setup_asm();
 
@@ -3623,6 +3787,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg(not(target_abi = "elfv1"))]
     fn test_ccall_stack_args() {
         let (mut asm, mut cb) = setup_asm();
 

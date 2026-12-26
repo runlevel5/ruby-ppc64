@@ -208,7 +208,11 @@ impl ZJITState {
 
         let startup_start_pos = cb.get_write_pos();
 
-        let entry_trampoline = gen_entry_trampoline(&mut cb).unwrap().raw_ptr(&cb);
+        let entry_trampoline = gen_entry_trampoline(&mut cb).unwrap();
+        // C calls a function through its descriptor with the ELFv1 ABI
+        #[cfg(target_arch = "powerpc64")]
+        let entry_trampoline = crate::backend::current::gen_c_function_ptr(&mut cb, entry_trampoline).unwrap();
+        let entry_trampoline = entry_trampoline.raw_ptr(&cb);
         let exit_trampoline = gen_exit_trampoline(&mut cb).unwrap();
         let function_stub_hit_trampoline = gen_function_stub_hit_trampoline(&mut cb).unwrap();
 
