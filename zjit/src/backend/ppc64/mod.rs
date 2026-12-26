@@ -713,14 +713,19 @@ impl Assembler {
         /// whose lowering already handles large displacements in ppc64_emit.
         fn split_only_stack_membase(asm: &mut Assembler, opnd: Opnd, scratch_opnd: Opnd) -> Opnd {
             match opnd {
-                Opnd::Mem(Mem { base: stack_membase @ MemBase::Stack { .. }, disp: opnd_disp, num_bits: opnd_num_bits }) => {
+                Opnd::Mem(Mem { base: stack_membase @ MemBase::Stack { .. }, disp: opnd_disp, .. }) => {
                     // Convert MemBase::Stack to MemBase::Reg(NATIVE_BASE_PTR) with the
                     // correct stack displacement. The stack slot value lives directly at
                     // [NATIVE_BASE_PTR + stack_disp], so we just adjust the base and
                     // combine displacements -- no indirection needed. Large
                     // displacements are handled by split_stack_membase().
+                    //
+                    // The slot holds all of what the register would, whatever the width of
+                    // the VReg, so that reading it at another width gives what the register
+                    // would give, in either byte order.
+                    assert_eq!(0, opnd_disp, "a spilled VReg is read and written as a whole");
                     let Mem { base, disp: stack_disp, .. } = asm.stack_state.stack_membase_to_mem(stack_membase);
-                    Opnd::Mem(Mem { base, disp: stack_disp + opnd_disp, num_bits: opnd_num_bits })
+                    Opnd::Mem(Mem { base, disp: stack_disp, num_bits: 64 })
                 }
                 Opnd::Mem(Mem { base: MemBase::StackIndirect { stack_idx }, disp: opnd_disp, num_bits: opnd_num_bits }) => {
                     // The spilled value (a pointer) lives at a stack slot. Load it
@@ -741,8 +746,8 @@ impl Assembler {
         /// If opnd is Opnd::Mem, lower it to scratch_opnd. You should use this when `opnd` is read by the instruction, not written.
         fn split_memory_read(asm: &mut Assembler, opnd: Opnd, scratch_opnd: Opnd) -> Opnd {
             if let Opnd::Mem(_) = opnd {
-                let opnd = split_stack_membase(asm, opnd, scratch_opnd);
                 let scratch_opnd = opnd.num_bits().map(|num_bits| scratch_opnd.with_num_bits(num_bits)).unwrap_or(scratch_opnd);
+                let opnd = split_stack_membase(asm, opnd, scratch_opnd);
                 asm.load_into(scratch_opnd, opnd);
                 scratch_opnd
             } else {
@@ -772,6 +777,58 @@ impl Assembler {
                     scratch_opnd
                 }
                 _ => split_stack_membase(asm, opnd, scratch_opnd),
+            }
+        }
+
+        /// The width of a spilled VReg, if opnd is one
+        fn stack_slot_num_bits(opnd: Opnd) -> Option<u8> {
+            match opnd {
+                Opnd::Mem(Mem { base: MemBase::Stack { .. }, num_bits, .. }) => Some(num_bits),
+                _ => None,
+            }
+        }
+
+        /// Move src to dest, either of which may be a spilled VReg. A move between registers
+        /// of fewer than 64 bits leaves zero above them. A stack slot holds all of a register,
+        /// so such a move in or out of one goes through a register to do the same.
+        fn split_move(asm: &mut Assembler, dest: Opnd, src: Opnd, dest_scratch: Opnd, src_scratch: Opnd) {
+            let src_slot_bits = stack_slot_num_bits(src);
+            let src_bits = match src {
+                Opnd::Reg(Reg { num_bits, .. }) => Some(num_bits),
+                _ => src_slot_bits,
+            };
+            let dest_slot_bits = stack_slot_num_bits(dest);
+            let dest = split_stack_membase(asm, dest, dest_scratch);
+            match dest {
+                Opnd::Reg(_) => {
+                    let src = split_stack_membase(asm, src, src_scratch);
+                    match src_slot_bits {
+                        Some(num_bits) if num_bits < 64 => {
+                            asm.load_into(dest.with_num_bits(64), src);
+                            // (load_into takes a register and itself for a no-op)
+                            asm.push_insn(Insn::LoadInto { dest, opnd: dest.with_num_bits(num_bits) });
+                        }
+                        // If src and dest are the same, this is a redundant move
+                        _ => if src != dest {
+                            asm.load_into(dest, src);
+                        }
+                    }
+                }
+                Opnd::Mem(_) => {
+                    let num_bits = dest_slot_bits.zip(src_bits).map(|(dest_bits, src_bits)| dest_bits.min(src_bits));
+                    match num_bits {
+                        Some(num_bits) if num_bits < 64 => {
+                            let src = split_memory_read(asm, src, src_scratch);
+                            asm.load_into(src_scratch.with_num_bits(num_bits), src.with_num_bits(num_bits));
+                            asm.store(dest, src_scratch);
+                        }
+                        _ => {
+                            let src = split_store_source(asm, src, src_scratch);
+                            asm.store(dest, src);
+                        }
+                    }
+                }
+                _ => unreachable!("unexpected destination of a move: {dest:?}"),
             }
         }
 
@@ -843,7 +900,12 @@ impl Assembler {
                         }
                     }
                     Insn::LoadSExt { opnd, out } => {
-                        *opnd = split_stack_membase(asm, *opnd, SCRATCH0_OPND);
+                        // A spilled VReg is extended from a register, like one that isn't
+                        *opnd = if stack_slot_num_bits(*opnd).is_some() {
+                            split_memory_read(asm, *opnd, SCRATCH0_OPND)
+                        } else {
+                            split_stack_membase(asm, *opnd, SCRATCH0_OPND)
+                        };
                         let mem_out = split_memory_write(out, SCRATCH0_OPND);
 
                         asm.push_insn(insn);
@@ -895,18 +957,7 @@ impl Assembler {
                     }
                     Insn::Load { opnd, out } |
                     Insn::LoadInto { opnd, dest: out } => {
-                        *out = split_stack_membase(asm, *out, SCRATCH1_OPND);
-
-                        if let Opnd::Mem(_) = out {
-                            *opnd = split_store_source(asm, *opnd, SCRATCH0_OPND);
-                            asm.store(*out, *opnd);
-                        } else {
-                            *opnd = split_stack_membase(asm, *opnd, SCRATCH0_OPND);
-                            // If in and out are the same, this is a redundant mov
-                            if opnd != out {
-                                asm.push_insn(insn);
-                            }
-                        }
+                        split_move(asm, *out, *opnd, SCRATCH1_OPND, SCRATCH0_OPND);
                     }
                     &mut Insn::IncrCounter { mem, value } => {
                         // It's split here to support IncrCounter in compile_exits.
@@ -920,16 +971,8 @@ impl Assembler {
                         asm.push_insn(insn);
                     }
                     Insn::Mov { dest, src } => {
-                        *dest = split_stack_membase(asm, *dest, SCRATCH1_OPND);
                         match dest {
-                            Opnd::Reg(_) => {
-                                *src = split_stack_membase(asm, *src, SCRATCH0_OPND);
-                                asm.load_into(*dest, *src);
-                            }
-                            Opnd::Mem(_) => {
-                                *src = split_store_source(asm, *src, SCRATCH0_OPND);
-                                asm.store(*dest, *src);
-                            }
+                            Opnd::Reg(_) | Opnd::Mem(_) => split_move(asm, *dest, *src, SCRATCH1_OPND, SCRATCH0_OPND),
                             _ => asm.push_insn(insn),
                         }
                     }
@@ -937,25 +980,17 @@ impl Assembler {
                         // SCRATCH0_OPND breaks cycles and SCRATCH1_OPND is for the source. The
                         // destination is a register or a stack slot, which needs neither.
                         for copy in parcopy::sequentialize_register(moves, Some(SCRATCH0_OPND)).unwrap() {
-                            let dest = split_only_stack_membase(asm, copy.destination, SCRATCH1_OPND);
+                            let dest = copy.destination;
                             let src = match copy.source {
                                 Opnd::Value(val) if val.special_const_p() => Opnd::UImm(val.as_u64()),
                                 src => src,
                             };
                             let dest = if dest == SCRATCH0_OPND { dest.with_num_bits(src.rm_num_bits()) } else { dest };
                             let src = if src == SCRATCH0_OPND { src.with_num_bits(dest.rm_num_bits()) } else { src };
-                            match dest {
-                                Opnd::Reg(_) => {
-                                    let src = split_stack_membase(asm, src, SCRATCH1_OPND);
-                                    asm.load_into(dest, src);
-                                }
-                                Opnd::Mem(Mem { num_bits, disp, .. }) => {
-                                    assert!(mem_disp_fits(num_bits, disp), "ParallelMov destination out of reach: {dest:?}");
-                                    let src = split_store_source(asm, src, SCRATCH1_OPND);
-                                    asm.store(dest, src);
-                                }
-                                _ => unreachable!("unexpected ParallelMov destination: {dest:?}"),
+                            if let Opnd::Mem(Mem { num_bits, disp, .. }) = split_only_stack_membase(asm, dest, SCRATCH1_OPND) {
+                                assert!(mem_disp_fits(num_bits, disp), "ParallelMov destination out of reach: {dest:?}");
                             }
+                            split_move(asm, dest, src, SCRATCH1_OPND, SCRATCH1_OPND);
                         }
                     }
                     &mut Insn::PatchPoint(ref data) => {
@@ -3811,6 +3846,56 @@ mod tests {
         0x14: std r0, 0x18(r30)
         ");
         assert_snapshot!(cb.hexdump_le(), @"00007ee808001ee8f8ff1ff810007ef8f8ff1fe818001ef8");
+    }
+
+    #[test]
+    fn test_scratch_split_spilled_narrow_values() {
+        let (mut asm, mut cb) = setup_asm();
+
+        // A slot holds all of the register, so a value narrower than 64 bits is at the
+        // same place in it whatever width it is read at, in either byte order
+        let byte = asm.load(Opnd::mem(8, SP, 8));
+        let wide = asm.and(byte.with_num_bits(64), Opnd::UImm(0xFF));
+        asm.store(Opnd::mem(64, SP, 16), wide);
+        let word = asm.load(Opnd::mem(32, SP, 24));
+        let extended = asm.load_sext(word);
+        asm.store(Opnd::mem(64, SP, 32), extended);
+        asm.compile_with_num_regs(&mut cb, 0);
+
+        assert_disasm_snapshot!(cb.disasm(), @"
+        0x0: lbz r0, 8(r30)
+        0x4: std r0, -8(r31)
+        0x8: ld r11, -8(r31)
+        0xc: andi. r11, r11, 0xff
+        0x10: std r11, -0x10(r31)
+        0x14: ld r0, -0x10(r31)
+        0x18: std r0, 0x10(r30)
+        0x1c: lwz r0, 0x18(r30)
+        0x20: std r0, -0x18(r31)
+        0x24: ld r11, -0x18(r31)
+        0x28: extsw r11, r11
+        0x2c: std r11, -0x20(r31)
+        0x30: ld r0, -0x20(r31)
+        0x34: std r0, 0x20(r30)
+        ");
+    }
+
+    #[test]
+    fn test_scratch_split_spilled_narrow_moves() {
+        let (mut asm, mut cb) = setup_asm();
+
+        // A move of fewer than 64 bits in or out of a slot leaves zero above them,
+        // like one between registers
+        let narrow = asm.load(Opnd::Reg(R4_REG).with_num_bits(32));
+        asm.load_into(Opnd::Reg(R5_REG).with_num_bits(32), narrow);
+        asm.compile_with_num_regs(&mut cb, 0);
+
+        assert_disasm_snapshot!(cb.disasm(), @"
+        0x0: clrldi r11, r4, 0x20
+        0x4: std r11, -8(r31)
+        0x8: ld r5, -8(r31)
+        0xc: clrldi r5, r5, 0x20
+        ");
     }
 
     #[test]
