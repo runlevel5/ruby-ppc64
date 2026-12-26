@@ -8,7 +8,7 @@ ZJIT is a method-based just-in-time (JIT) compiler for Ruby. It uses profile
 information from the interpreter to guide optimization in the compiler.
 
 ZJIT is currently supported for macOS, Linux and BSD on x86-64 and arm64/aarch64 CPUs,
-and for Linux on 64-bit PowerPC CPUs (POWER8 or later, ELFv2 ABI).
+and for Linux on 64-bit PowerPC CPUs (POWER8 or later).
 This project is open source and falls under the same license as CRuby.
 
 ## Current Limitations

@@ -91,7 +91,7 @@ impl PPC64Opnd {
     }
 }
 
-// Register roles below follow the 64-bit ELFv2 ABI.
+// Register roles below follow the 64-bit ELF ABIs, which agree on them.
 
 // volatile, reads as zero when used as a base register or as RA of addi/addis
 pub const R0_REG: PPC64Reg = PPC64Reg { num_bits: 64, reg_no: 0 };
@@ -115,7 +115,7 @@ pub const R10_REG: PPC64Reg = PPC64Reg { num_bits: 64, reg_no: 10 };
 // volatile
 pub const R11_REG: PPC64Reg = PPC64Reg { num_bits: 64, reg_no: 11 };
 
-// volatile, holds the callee's address at its global entry point
+// volatile, holds the callee's address at its global entry point with ELFv2
 pub const R12_REG: PPC64Reg = PPC64Reg { num_bits: 64, reg_no: 12 };
 
 // thread pointer

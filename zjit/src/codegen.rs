@@ -245,7 +245,11 @@ fn gen_iseq_entry_point(lock: &mut VmLock, iseq: IseqPtr, jit_exception: bool) -
     // We don't support exception handlers yet
     if jit_exception {
         lock.barrier();
-        return gen_exception_handler_counter(ZJITState::get_code_block());
+        let code_ptr = gen_exception_handler_counter(ZJITState::get_code_block())?;
+        // jit_exec_exception() calls this one, through its descriptor with the ELFv1 ABI
+        #[cfg(target_arch = "powerpc64")]
+        let code_ptr = crate::backend::current::gen_c_function_ptr(ZJITState::get_code_block(), code_ptr)?;
+        return Ok(code_ptr);
     }
 
     let IseqCodePtrs { start_ptr, .. } = gen_iseq(lock, iseq).inspect_err(|err| {
